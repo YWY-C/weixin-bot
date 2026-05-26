@@ -1,3 +1,4 @@
+import sys
 import asyncio
 import base64
 import json
@@ -5,9 +6,35 @@ import os
 import random
 import re
 import aiohttp
+from aiohttp import web
 import time
 from concurrent.futures import ThreadPoolExecutor
 from dusapi import DusAPI, DusConfig
+
+# 日志：同时写入文件和终端
+LOG_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "bot.log")
+_log_f = open(LOG_FILE, "a", encoding="utf-8")
+_orig_stdout = sys.stdout
+
+def _log_write(msg):
+    _log_f.write(msg)
+    _log_f.flush()
+    try:
+        _orig_stdout.write(msg)
+        _orig_stdout.flush()
+    except Exception:
+        pass
+
+class _LogStream:
+    def write(self, s): _log_write(s)
+    def flush(self): pass
+
+sys.stdout = _LogStream()
+sys.stderr = _LogStream()
+
+# Windows 上 ProactorEventLoop 的长连接会导致 WinError 121，改用 SelectorEventLoop
+if sys.platform == "win32":
+    asyncio.set_event_loop_policy(asyncio.WindowsSelectorEventLoopPolicy())
 
 executor = ThreadPoolExecutor(max_workers=4)
 ai = None  # 启动时从配置文件加载后初始化
@@ -94,14 +121,15 @@ def load_or_create_config() -> dict:
             print(f"  提示词   : {prompt_preview}{'...' if len(cfg.get('prompt','')) > 50 else ''}")
             print(dash)
 
-            choice = input("\n使用此配置继续？(直接回车或输入 Y 继续 / 输入 N 重新配置): ").strip().upper()
-            if choice == "N":
-                os.remove(CONFIG_FILE)
-                continue  # 回到循环顶部重新创建
+            # 自动跳过确认，直接使用已有配置
             return cfg
 # ==============================
 
 BASE_URL = "https://ilinkai.weixin.qq.com"
+WEB_PORT = int(os.environ.get("PORT", "8888"))
+_current_qr_url = ""
+_bot_status = "initializing"  # initializing / waiting_scan / connected / paused
+
 COMMANDS_MSG = (
     "连接成功！\n"
     "可用指令：\n"
@@ -111,6 +139,43 @@ COMMANDS_MSG = (
     "\n非指令输入即为 AI 对话"
 )
 
+# ========== Web 面板：显示二维码和状态 ==========
+QR_PAGE_HTML = """<!DOCTYPE html>
+<html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>body{{font-family:sans-serif;text-align:center;padding:20px;background:#f5f5f5}}
+.card{{background:#fff;border-radius:12px;padding:24px;max-width:360px;margin:20px auto;box-shadow:0 2px 8px rgba(0,0,0,.1)}}
+.qr{{width:240px;height:240px;margin:16px auto}}
+.status{{font-size:14px;color:#666;margin:8px 0}}
+.title{{font-size:18px;font-weight:bold;color:#333}}</style>
+<script>
+function load(){setInterval(function(){fetch('/api/status').then(function(r){return r.json()}).then(function(d){
+document.getElementById('status').innerText=d.status;document.getElementById('qr_url').innerText=d.qr_url||'';
+if(d.qr_url){document.getElementById('qr').innerHTML='<img src="'+d.qr_url+'" width="240" height="240">';}
+})},3000);}
+</script></head><body onload="load()">
+<div class="card">
+<div class="title">WeChat Bot</div>
+<div id="status" class="status">loading...</div>
+<div id="qr" class="qr"></div>
+<div id="qr_url" style="font-size:12px;word-break:break-all;color:#999"></div>
+</div></body></html>"""
+
+async def web_handler(request):
+    text = request.match_info.get('path', '')
+    if text == 'api/status':
+        return web.json_response({"status": _bot_status, "qr_url": _current_qr_url})
+    return web.Response(text=QR_PAGE_HTML, content_type="text/html")
+
+async def start_web_server():
+    app = web.Application()
+    app.router.add_get('/', web_handler)
+    app.router.add_get('/{path:.*}', web_handler)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    site = web.TCPSite(runner, '0.0.0.0', WEB_PORT)
+    await site.start()
+    print(f"Web 面板: http://<服务器IP>:{WEB_PORT}")
+# =============================================
 
 def make_headers(token=None):
     uin = str(random.randint(0, 0xFFFFFFFF))
@@ -307,7 +372,16 @@ async def reconnect_timer_task(session, bot_token_ref, bot_base_url_ref, last_co
 
 
 async def main():
+    global _bot_status, _current_qr_url
     async with aiohttp.ClientSession() as session:
+      _web_started = False
+      while True:
+        # 启动 Web 面板（仅首次）
+        if not _web_started:
+            asyncio.create_task(start_web_server())
+            _web_started = True
+            await asyncio.sleep(0.5)
+
         # 1. 获取二维码
         async with session.get(
             f"{BASE_URL}/ilink/bot/get_bot_qrcode?bot_type=3"
@@ -330,8 +404,14 @@ async def main():
                     f.write(base64.b64decode(b64))
                 print(f"二维码已保存到 qrcode.{ext}")
             elif content.startswith("http"):
+                # 生成本地二维码图片，方便在电脑上扫描
+                import qrcode as qrcode_gen
+                img = qrcode_gen.make(content)
+                img.save("qrcode.png")
+                _current_qr_url = content
+                _bot_status = "waiting_scan"
                 print("二维码图片地址:", content)
-                print("请将图片地址复制后在微信里发给文件传输助手，然后在手机端微信打开链接即可连接！！")
+                print("二维码已保存到 qrcode.png，请用手机微信扫描此图片")
             elif content.startswith("<svg"):
                 with open("qrcode.svg", "w", encoding="utf-8") as f:
                     f.write(content)
@@ -345,25 +425,40 @@ async def main():
         print("等待扫码...")
         bot_token = None
         bot_base_url = ""
+        qr_refresh_count = 0
         while True:
             async with session.get(
                 f"{BASE_URL}/ilink/bot/get_qrcode_status?qrcode={qrcode}"
             ) as res:
                 status = await res.json(content_type=None)
 
-            if status.get("status") == "confirmed":
+            st = status.get("status", "")
+            if st == "confirmed":
                 bot_token = status["bot_token"]
                 bot_base_url = status.get("baseurl", "")
+                _bot_status = "connected"
+                _current_qr_url = ""
                 print(f"登录成功！baseurl={bot_base_url}")
                 print(f"{'='*40}\n{COMMANDS_MSG}\n{'='*40}")
                 break
-            await asyncio.sleep(1)
+            elif st == "expired":
+                qr_refresh_count += 1
+                if qr_refresh_count >= 5:
+                    print("二维码过期次数过多，退出")
+                    return
+                print(f"二维码已过期（{qr_refresh_count}/5），重新生成...")
+                break  # 跳出内层等待循环，外层会重新生成二维码
+            await asyncio.sleep(2)
+
+        if bot_token is None:
+            continue  # 二维码过期，回到外层重新生成
 
         # 3. 共享状态（可变引用，传给定时器任务和消息循环）
         bot_token_ref = [bot_token]
         bot_base_url_ref = [bot_base_url]
         last_contact = {"from_id": None, "context_token": None}
         typing_ticket_cache = {}
+        paused = [False]  # 暂停标志：True 时不回复 AI，只响应口令
         welcomed_users = set()
         reconnect_asked = asyncio.Event()
         warning_active = [False]
@@ -382,13 +477,18 @@ async def main():
         get_updates_buf = ""
         print("开始监听消息...")
         while True:
-            result = await api_post(
-                session,
-                "ilink/bot/getupdates",
-                {"get_updates_buf": get_updates_buf, "base_info": {"channel_version": "1.0.2"}},
-                bot_token_ref[0],
-                bot_base_url_ref[0] or None,
-            )
+            try:
+                result = await api_post(
+                    session,
+                    "ilink/bot/getupdates",
+                    {"get_updates_buf": get_updates_buf, "base_info": {"channel_version": "1.0.2"}},
+                    bot_token_ref[0],
+                    bot_base_url_ref[0] or None,
+                )
+            except Exception as e:
+                print(f"[主循环] getupdates 异常: {e}，2 秒后重试...")
+                await asyncio.sleep(2)
+                continue
             get_updates_buf = result.get("get_updates_buf") or get_updates_buf
 
             for msg in result.get("msgs") or []:
@@ -468,6 +568,28 @@ async def main():
                                             bot_token_ref, bot_base_url_ref)
                     continue
 
+                # 退下吧 — 暂停 AI 回复，只响应口令
+                if text.strip() == "退下吧":
+                    paused[0] = True
+                    _bot_status = "paused"
+                    await send_msg_safe(session, from_id, context_token,
+                                        "好的，已暂停。说「回来」恢复对话",
+                                        bot_token_ref, bot_base_url_ref)
+                    continue
+
+                # 回来 — 恢复 AI 回复
+                if text.strip() == "回来":
+                    paused[0] = False
+                    _bot_status = "connected"
+                    await send_msg_safe(session, from_id, context_token,
+                                        "已回来，继续聊天吧",
+                                        bot_token_ref, bot_base_url_ref)
+                    continue
+
+                # 暂停模式下忽略其他消息
+                if paused[0]:
+                    continue
+
                 # getconfig 获取 typing_ticket（每个用户缓存一次）
                 if from_id not in typing_ticket_cache:
                     cfg = await api_post(
@@ -540,10 +662,17 @@ print(
 )
 
 _raw_cfg = load_or_create_config()
+# 环境变量优先于 config.json（用于云部署）
+_api_key = os.environ.get("DEEPSEEK_API_KEY", _raw_cfg["api_key"])
+_base_url = os.environ.get("DEEPSEEK_BASE_URL", _raw_cfg["base_url"])
+_model = os.environ.get("DEEPSEEK_MODEL", _raw_cfg["model"])
+_prompt = os.environ.get("BOT_PROMPT", _raw_cfg["prompt"])
+_api_type = os.environ.get("API_TYPE", _raw_cfg.get("api_type", "anthropic"))
 ai = DusAPI(DusConfig(
-    api_key=_raw_cfg["api_key"],
-    base_url=_raw_cfg["base_url"],
-    model1=_raw_cfg["model"],
-    prompt=_raw_cfg["prompt"],
+    api_key=_api_key,
+    base_url=_base_url,
+    model1=_model,
+    prompt=_prompt,
+    api_type=_api_type,
 ))
 asyncio.run(main())

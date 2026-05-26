@@ -1,0 +1,7 @@
+config.json
+bot.log
+bot_error.log
+qrcode.png
+qrcode.svg
+*.pyc
+__pycache__/
